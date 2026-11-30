@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { ApiError } from "../api/client";
 
 export function Spinner({ className = "" }: { className?: string }) {
@@ -45,7 +46,10 @@ export function Modal({ title, onClose, children, wide = false }: {
       ?? el?.querySelector<HTMLElement>("button"))?.focus();
   }, []);
 
-  return (
+  // Rendered into <body>: an ancestor with a backdrop-filter or transform (the sticky toolbars
+  // have backdrop-blur) becomes the containing block for `fixed`, which squeezed the overlay
+  // into the toolbar (issue #29).
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-overlay p-4 pt-[10vh]"
          onMouseDown={(e) => e.target === e.currentTarget && close.current()}>
       <div role="dialog" aria-label={title}
@@ -56,7 +60,8 @@ export function Modal({ title, onClose, children, wide = false }: {
         </div>
         <div ref={body}>{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

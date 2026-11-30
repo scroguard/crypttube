@@ -855,6 +855,11 @@ test("dialogs keep focus while typing (create performer, studio, tag)", async ()
     await nav(navName).click();
     await page.getByRole("button", { name: button }).click();
     const dialog = page.getByRole("dialog", { name: button });
+    // Issue #29: opened from the sticky toolbar, the overlay must cover the window, not
+    // the toolbar's strip (its backdrop-blur used to be the containing block).
+    const overlay = await dialog.evaluate((el) => el.parentElement!.getBoundingClientRect().height);
+    expect(overlay).toBe(page.viewportSize()!.height);
+    await expect(dialog.getByRole("button", { name: "Create" })).toBeInViewport({ ratio: 1 });
     const input = dialog.getByLabel("Name");
     await expect(input).toBeFocused();
     await input.pressSequentially(name, { delay: 20 });
