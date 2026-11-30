@@ -23,6 +23,13 @@ log = logging.getLogger(__name__)
 
 # Beyond this many distinct directories, one full-library scan is cheaper.
 MAX_DIRS_PER_LIBRARY = 50
+# How often (in run-loop ticks of TICK_SECONDS) to look for libraries that should be watched but aren't.
+DEAD_CHECK_EVERY = 60
+TICK_SECONDS = 1.0
+# A library whose watch failed to start is retried after RETRY_FIRST, doubling up to RETRY_MAX. The inotify
+# limit (ENOSPC) needs an operator, so it waits the maximum straight away (Plumb M1, #31 round 2).
+RETRY_FIRST = 60.0
+RETRY_MAX = 3600.0
 
 
 def collapse(dirs: set[str]) -> list[str]:
@@ -32,6 +39,24 @@ def collapse(dirs: set[str]) -> list[str]:
         if not any(d == k or d.startswith(k.rstrip("/") + "/") for k in kept):
             kept.append(d)
     return kept
+
+
+async def enqueue_rescans_if_due(pool: asyncpg.Pool, hours: float) -> int:
+    """A full scan of each watched library that hasn't had one queued, run or running within
+    `hours` (issue #30): the safety net for changes inotify never reports. Returns jobs queued."""
+    if hours <= 0:
+        return 0
+    due = await pool.fetch(
+        """SELECT l.id FROM library_paths l
+           WHERE l.enabled AND l.watch AND NOT EXISTS (
+               SELECT 1 FROM jobs j WHERE j.kind = 'scan' AND j.dedupe_key IN ('scan:' || l.id, 'scan:all')
+                 AND (j.status IN ('queued', 'running') OR j.created_at > now() - make_interval(secs => $1)))
+           ORDER BY l.id""", hours * 3600)
+    for r in due:
+        await jobs.enqueue(pool, "scan", {"library_id": r["id"], "path": None}, dedupe_key=scan_dedupe_key(r["id"]))
+    if due:
+        log.info("queued the periodic rescan of %d watched librar%s", len(due), "y" if len(due) == 1 else "ies")
+    return len(due)
 
 
 def scan_dedupe_key(library_id: int | None, path: str | None = None) -> str:
@@ -127,6 +152,16 @@ def _inotify_fds() -> set[int]:
     return fds
 
 
+def _alive(observer) -> bool:
+    """The observer's dispatcher thread AND its emitters, the threads that actually read the
+    filesystem. An emitter can stop on its own (a polling emitter whose share drops emits one
+    delete and quits) while the observer itself stays alive (Plumb M1 on #31)."""
+    is_alive = getattr(observer, "is_alive", None)
+    if is_alive and not is_alive():
+        return False
+    return all(e.is_alive() for e in getattr(observer, "emitters", ()))
+
+
 def _stop_observer(observer) -> None:
     try:
         observer.stop()
@@ -154,6 +189,8 @@ class LibraryWatcher:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._roots: dict[int, str] = {}
         self._lock = asyncio.Lock()
+        self._retry_at: dict[int, tuple[float, float]] = {}     # library -> (when, last delay)
+        self._retry_task: asyncio.Task | None = None
 
     def _emit(self, library_id: int, directory: str) -> None:
         # Called on watchdog's thread.
@@ -183,28 +220,48 @@ class LibraryWatcher:
             return None, WATCH_LIMIT_HINT if e.errno == 28 else str(e)
         return observer, None
 
-    async def reload(self) -> None:
-        """Bring running observers in line with library_paths (enabled AND watch)."""
+    def _backoff(self, library_id: int, error: str | None) -> None:
+        if error is None:
+            self._retry_at.pop(library_id, None)
+            return
+        _, last = self._retry_at.get(library_id, (0.0, 0.0))
+        delay = RETRY_MAX if error == WATCH_LIMIT_HINT else min(RETRY_MAX, last * 2 if last else RETRY_FIRST)
+        self._retry_at[library_id] = (time.monotonic() + delay, delay)
+
+    def _due(self, library_id: int) -> bool:
+        return self._retry_at.get(library_id, (0.0, 0.0))[0] <= time.monotonic()
+
+    async def reload(self, *, only_due: bool = False) -> None:
+        """Bring running observers in line with library_paths (enabled AND watch). With only_due
+        (the periodic retry), a library whose start failed waits out its backoff; a reload asked
+        for by a library change retries everything at once."""
         self._loop = asyncio.get_running_loop()
         async with self._lock:
             rows = await self.pool.fetch("SELECT id, path FROM library_paths WHERE enabled AND watch ORDER BY id")
             wanted = {r["id"]: r["path"].rstrip("/") for r in rows}
             self._roots = wanted
 
-            for lid in [lid for lid, (path, _) in self._observers.items() if wanted.get(lid) != path]:
+            # Also restarts an observer whose thread has died (issue #30): it would otherwise
+            # report "active" while seeing nothing.
+            for lid in [lid for lid, (path, obs) in self._observers.items()
+                        if wanted.get(lid) != path or not _alive(obs)]:
                 _, observer = self._observers.pop(lid)
                 await asyncio.to_thread(_stop_observer, observer)
             await self.pool.execute(
                 "UPDATE library_paths SET watch_state = NULL, watch_error = NULL "
                 "WHERE NOT (enabled AND watch) AND watch_state IS NOT NULL")
 
-            new = {lid: path for lid, path in wanted.items() if lid not in self._observers}
+            for lid in [lid for lid in self._retry_at if lid not in wanted]:
+                del self._retry_at[lid]
+            new = {lid: path for lid, path in wanted.items()
+                   if lid not in self._observers and (not only_due or self._due(lid))}
             if new:
                 await self.pool.execute(
                     "UPDATE library_paths SET watch_state = 'starting', watch_error = NULL WHERE id = ANY($1)",
                     list(new))
             for lid, path in new.items():
                 observer, error = await asyncio.to_thread(self._start, lid, path)
+                self._backoff(lid, error)
                 if observer is not None:
                     self._observers[lid] = (path, observer)
                 else:
@@ -216,6 +273,8 @@ class LibraryWatcher:
                      "y" if len(wanted) == 1 else "ies")
 
     def stop(self) -> None:
+        if self._retry_task is not None:
+            self._retry_task.cancel()
         for _, observer in self._observers.values():
             _stop_observer(observer)
         self._observers.clear()
@@ -235,14 +294,35 @@ class LibraryWatcher:
                 count += 1
         return count
 
+    def dead(self) -> list[int]:
+        """Libraries that should be watched but aren't, and are due a try: a dead observer or
+        emitter, or a start that failed (the path was away) once its backoff has passed."""
+        return sorted([lid for lid, (_, observer) in self._observers.items() if not _alive(observer)]
+                      + [lid for lid in self._roots if lid not in self._observers and self._due(lid)])
+
+    async def _retry(self) -> None:
+        try:
+            await self.reload(only_due=True)
+        except Exception:
+            log.exception("watcher retry failed")
+
     async def run(self, stop: asyncio.Event) -> None:
+        ticks = 0
         while not stop.is_set():
+            ticks += 1        # counted even when flush fails, so the dead check still runs
             try:
                 await self.flush()
             except Exception:
                 log.exception("watcher flush failed")
+            # The retry runs as its own task, never inline: starting a watch can take minutes, and
+            # flushing must go on meanwhile. Not while a reload holds the lock (libraries still
+            # starting would look unwatched), and one retry at a time.
+            if (ticks % DEAD_CHECK_EVERY == 0 and not self._lock.locked()
+                    and (self._retry_task is None or self._retry_task.done()) and (dead := self.dead())):
+                log.warning("not watching librar%s %s; trying again", "y" if len(dead) == 1 else "ies", dead)
+                self._retry_task = asyncio.create_task(self._retry())
             try:
-                await asyncio.wait_for(stop.wait(), timeout=1)
+                await asyncio.wait_for(stop.wait(), timeout=TICK_SECONDS)
             except TimeoutError:
                 pass
         self.stop()

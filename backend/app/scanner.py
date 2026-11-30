@@ -23,6 +23,7 @@ from pathlib import Path
 import asyncpg
 
 from app import crypto, folder_links, media
+from app.config import get_settings
 from app.jobs import JobContext
 
 log = logging.getLogger(__name__)
@@ -145,7 +146,7 @@ class Scanner:
         self._folder_galleries: dict[str, int] = {}
         self._folder_locks: dict[str, asyncio.Lock] = {}
         self._affected_galleries: set[int] = set()
-        self._failures: list[tuple[Entry, str]] = []
+        self._failures: list[tuple[Entry, str, bool]] = []    # entry, reason, timed out
         self._indexed: list[str] = []
         self._has_links = False
         self._moved_from: dict[int, str] = {}
@@ -180,24 +181,34 @@ class Scanner:
             )
         }
 
-        settle_cutoff = datetime.now(timezone.utc) - timedelta(seconds=self.settle_seconds)
+        now = datetime.now(timezone.utc)
+        settle_cutoff = now - timedelta(seconds=self.settle_seconds)
+        # A modification time in the future (a NAS whose clock runs ahead) would look unsettled on
+        # every scan, and the scan re-queues itself while anything is unsettled; treat it as settled.
+        # The trade-off: with a clock more than settle_seconds ahead, a file still being copied can be
+        # indexed half-written; the next scan sees it change and indexes it again (README).
+        future = now + timedelta(seconds=self.settle_seconds)
         seen = {e.path for e in entries}
         # Files under a folder that couldn't be listed are unknown, not missing.
         blind = tuple(d.rstrip("/") + "/" for d in unreadable_dirs)
         vanished = [r for p, r in existing.items() if p not in seen and not p.startswith(blind)]
 
-        # Files known to be unreadable are left alone until they change.
-        unreadable = {
-            r["path"]: (r["size"], r["mod_time"])
-            for r in await self.pool.fetch(
-                """SELECT path, size, mod_time FROM unreadable_files
-                   WHERE library_id = $1 AND (path = $2 OR starts_with(path, $3))""",
-                library_id, str(root), str(root).rstrip("/") + "/",
-            )
-        }
+        # Files known to be unreadable are left alone until they change. A probe that only timed
+        # out is no verdict on the file (a busy host can starve it), so it's tried again once
+        # probe_timeout_retry_hours have passed (issue #30).
+        known = await self.pool.fetch(
+            """SELECT path, size, mod_time,
+                      timed_out AND last_seen < now() - make_interval(secs => $4) AS retry
+               FROM unreadable_files
+               WHERE library_id = $1 AND (path = $2 OR starts_with(path, $3))""",
+            library_id, str(root), str(root).rstrip("/") + "/",
+            get_settings().probe_timeout_retry_hours * 3600,
+        )
+        unreadable = {r["path"]: (r["size"], r["mod_time"]) for r in known if not r["retry"]}
+        known_unreadable = [r["path"] for r in known]     # all of them, so a deleted one is forgotten
         new, changed, reappeared = [], [], []
         for e in entries:
-            if e.mod_time > settle_cutoff:
+            if settle_cutoff < e.mod_time <= future:
                 self.stats.unsettled += 1
                 continue
             row = existing.get(e.path)
@@ -259,7 +270,7 @@ class Scanner:
 
         await self._finalize_galleries()
         await pair_live_photos(self.pool, library_id)
-        await self._record_unreadable(library_id, [p for p in unreadable if p not in seen])
+        await self._record_unreadable(library_id, [p for p in known_unreadable if p not in seen])
         return self.stats
 
     async def _record_unreadable(self, library_id: int, gone: list[str]) -> None:
@@ -267,11 +278,13 @@ class Scanner:
         async with self.pool.acquire() as conn, conn.transaction():
             if self._failures:
                 await conn.executemany(
-                    """INSERT INTO unreadable_files (path, library_id, size, mod_time, reason)
-                       VALUES ($1, $2, $3, $4, $5)
+                    """INSERT INTO unreadable_files (path, library_id, size, mod_time, reason, timed_out)
+                       VALUES ($1, $2, $3, $4, $5, $6)
                        ON CONFLICT (path) DO UPDATE SET library_id = EXCLUDED.library_id, size = EXCLUDED.size,
-                           mod_time = EXCLUDED.mod_time, reason = EXCLUDED.reason, last_seen = now()""",
-                    [(e.path, library_id, e.size, e.mod_time, reason) for e, reason in self._failures])
+                           mod_time = EXCLUDED.mod_time, reason = EXCLUDED.reason, timed_out = EXCLUDED.timed_out,
+                           last_seen = now()""",
+                    [(e.path, library_id, e.size, e.mod_time, reason, timed_out)
+                     for e, reason, timed_out in self._failures])
             forget = self._indexed + gone
             if forget:
                 await conn.execute("DELETE FROM unreadable_files WHERE path = ANY($1::text[])", forget)
@@ -374,7 +387,8 @@ class Scanner:
         except (media.ProbeError, OSError, ValueError, asyncpg.PostgresError) as exc:
             self._record_failure(e, exc)
             if not isinstance(exc, asyncpg.PostgresError):     # a database hiccup isn't the file's fault
-                self._failures.append((e, str(exc).strip()[:1000] or type(exc).__name__))
+                self._failures.append((e, str(exc).strip()[:1000] or type(exc).__name__,
+                                       isinstance(exc, media.ProbeTimeout)))
 
     def _record_failure(self, e: Entry, exc: Exception) -> None:
         log.warning("failed to index %s: %s", e.path, exc)
