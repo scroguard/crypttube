@@ -23,8 +23,13 @@ log = logging.getLogger(__name__)
 
 # Beyond this many distinct directories, one full-library scan is cheaper.
 MAX_DIRS_PER_LIBRARY = 50
-# How often (in run-loop seconds) to look for observers whose thread has died.
+# How often (in run-loop ticks of TICK_SECONDS) to look for libraries that should be watched but aren't.
 DEAD_CHECK_EVERY = 60
+TICK_SECONDS = 1.0
+# A library whose watch failed to start is retried after RETRY_FIRST, doubling up to RETRY_MAX. The inotify
+# limit (ENOSPC) needs an operator, so it waits the maximum straight away (Plumb M1, #31 round 2).
+RETRY_FIRST = 60.0
+RETRY_MAX = 3600.0
 
 
 def collapse(dirs: set[str]) -> list[str]:
@@ -184,6 +189,8 @@ class LibraryWatcher:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._roots: dict[int, str] = {}
         self._lock = asyncio.Lock()
+        self._retry_at: dict[int, tuple[float, float]] = {}     # library -> (when, last delay)
+        self._retry_task: asyncio.Task | None = None
 
     def _emit(self, library_id: int, directory: str) -> None:
         # Called on watchdog's thread.
@@ -213,8 +220,21 @@ class LibraryWatcher:
             return None, WATCH_LIMIT_HINT if e.errno == 28 else str(e)
         return observer, None
 
-    async def reload(self) -> None:
-        """Bring running observers in line with library_paths (enabled AND watch)."""
+    def _backoff(self, library_id: int, error: str | None) -> None:
+        if error is None:
+            self._retry_at.pop(library_id, None)
+            return
+        _, last = self._retry_at.get(library_id, (0.0, 0.0))
+        delay = RETRY_MAX if error == WATCH_LIMIT_HINT else min(RETRY_MAX, last * 2 if last else RETRY_FIRST)
+        self._retry_at[library_id] = (time.monotonic() + delay, delay)
+
+    def _due(self, library_id: int) -> bool:
+        return self._retry_at.get(library_id, (0.0, 0.0))[0] <= time.monotonic()
+
+    async def reload(self, *, only_due: bool = False) -> None:
+        """Bring running observers in line with library_paths (enabled AND watch). With only_due
+        (the periodic retry), a library whose start failed waits out its backoff; a reload asked
+        for by a library change retries everything at once."""
         self._loop = asyncio.get_running_loop()
         async with self._lock:
             rows = await self.pool.fetch("SELECT id, path FROM library_paths WHERE enabled AND watch ORDER BY id")
@@ -231,13 +251,17 @@ class LibraryWatcher:
                 "UPDATE library_paths SET watch_state = NULL, watch_error = NULL "
                 "WHERE NOT (enabled AND watch) AND watch_state IS NOT NULL")
 
-            new = {lid: path for lid, path in wanted.items() if lid not in self._observers}
+            for lid in [lid for lid in self._retry_at if lid not in wanted]:
+                del self._retry_at[lid]
+            new = {lid: path for lid, path in wanted.items()
+                   if lid not in self._observers and (not only_due or self._due(lid))}
             if new:
                 await self.pool.execute(
                     "UPDATE library_paths SET watch_state = 'starting', watch_error = NULL WHERE id = ANY($1)",
                     list(new))
             for lid, path in new.items():
                 observer, error = await asyncio.to_thread(self._start, lid, path)
+                self._backoff(lid, error)
                 if observer is not None:
                     self._observers[lid] = (path, observer)
                 else:
@@ -249,6 +273,8 @@ class LibraryWatcher:
                      "y" if len(wanted) == 1 else "ies")
 
     def stop(self) -> None:
+        if self._retry_task is not None:
+            self._retry_task.cancel()
         for _, observer in self._observers.values():
             _stop_observer(observer)
         self._observers.clear()
@@ -269,10 +295,16 @@ class LibraryWatcher:
         return count
 
     def dead(self) -> list[int]:
-        """Libraries that should be watched but aren't: a dead observer or emitter, or a start
-        that failed (the path was away), which is retried on the next check."""
+        """Libraries that should be watched but aren't, and are due a try: a dead observer or
+        emitter, or a start that failed (the path was away) once its backoff has passed."""
         return sorted([lid for lid, (_, observer) in self._observers.items() if not _alive(observer)]
-                      + [lid for lid in self._roots if lid not in self._observers])
+                      + [lid for lid in self._roots if lid not in self._observers and self._due(lid)])
+
+    async def _retry(self) -> None:
+        try:
+            await self.reload(only_due=True)
+        except Exception:
+            log.exception("watcher retry failed")
 
     async def run(self, stop: asyncio.Event) -> None:
         ticks = 0
@@ -280,13 +312,17 @@ class LibraryWatcher:
             ticks += 1        # counted even when flush fails, so the dead check still runs
             try:
                 await self.flush()
-                if ticks % DEAD_CHECK_EVERY == 0 and (dead := self.dead()):
-                    log.warning("not watching librar%s %s; trying again", "y" if len(dead) == 1 else "ies", dead)
-                    await self.reload()
             except Exception:
                 log.exception("watcher flush failed")
+            # The retry runs as its own task, never inline: starting a watch can take minutes, and
+            # flushing must go on meanwhile. Not while a reload holds the lock (libraries still
+            # starting would look unwatched), and one retry at a time.
+            if (ticks % DEAD_CHECK_EVERY == 0 and not self._lock.locked()
+                    and (self._retry_task is None or self._retry_task.done()) and (dead := self.dead())):
+                log.warning("not watching librar%s %s; trying again", "y" if len(dead) == 1 else "ies", dead)
+                self._retry_task = asyncio.create_task(self._retry())
             try:
-                await asyncio.wait_for(stop.wait(), timeout=1)
+                await asyncio.wait_for(stop.wait(), timeout=TICK_SECONDS)
             except TimeoutError:
                 pass
         self.stop()
