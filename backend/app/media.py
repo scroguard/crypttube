@@ -176,6 +176,9 @@ def input_options(src: str) -> list[str]:
     return ["-protocol_whitelist", protocols, "-format_whitelist", INPUT_FORMATS]
 
 
+PROBE_TIMEOUT_PREFIX = "ffprobe timed out"     # the scanner retries these later (issue #30)
+
+
 async def ffprobe(path: str, timeout: float = 60) -> dict:
     with crypto.ffmpeg_input(path) as src:
         return await _ffprobe(src, timeout)
@@ -192,7 +195,7 @@ async def _ffprobe(path: str, timeout: float) -> dict:
     except TimeoutError:
         proc.kill()
         await proc.wait()
-        raise ProbeError(f"ffprobe timed out after {timeout}s")
+        raise ProbeError(f"{PROBE_TIMEOUT_PREFIX} after {timeout}s")
     if proc.returncode != 0:
         raise ProbeError(err.decode(errors="replace").strip() or f"ffprobe exited {proc.returncode}")
     return json.loads(out)

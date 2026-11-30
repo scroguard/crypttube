@@ -23,6 +23,7 @@ from pathlib import Path
 import asyncpg
 
 from app import crypto, folder_links, media
+from app.config import get_settings
 from app.jobs import JobContext
 
 log = logging.getLogger(__name__)
@@ -186,13 +187,17 @@ class Scanner:
         blind = tuple(d.rstrip("/") + "/" for d in unreadable_dirs)
         vanished = [r for p, r in existing.items() if p not in seen and not p.startswith(blind)]
 
-        # Files known to be unreadable are left alone until they change.
+        # Files known to be unreadable are left alone until they change. A probe that only timed
+        # out is no verdict on the file (a busy host can starve it), so it's tried again once
+        # probe_timeout_retry_hours have passed (issue #30).
         unreadable = {
             r["path"]: (r["size"], r["mod_time"])
             for r in await self.pool.fetch(
                 """SELECT path, size, mod_time FROM unreadable_files
-                   WHERE library_id = $1 AND (path = $2 OR starts_with(path, $3))""",
+                   WHERE library_id = $1 AND (path = $2 OR starts_with(path, $3))
+                     AND NOT (starts_with(reason, $4) AND last_seen < now() - make_interval(secs => $5))""",
                 library_id, str(root), str(root).rstrip("/") + "/",
+                media.PROBE_TIMEOUT_PREFIX, get_settings().probe_timeout_retry_hours * 3600,
             )
         }
         new, changed, reappeared = [], [], []

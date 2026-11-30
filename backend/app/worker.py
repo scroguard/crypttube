@@ -22,7 +22,7 @@ from app.db import create_pool, migrate
 from app.deletion import DeleteError
 from app.media import ProbeError
 from app.scanner import ScanError, Scanner, ScanStats
-from app.watcher import LibraryWatcher, scan_dedupe_key
+from app.watcher import LibraryWatcher, enqueue_rescans_if_due, scan_dedupe_key
 
 log = logging.getLogger("worker")
 
@@ -498,12 +498,15 @@ SCHEDULE_CHECK_SECONDS = 60
 async def schedule_loop(pool: asyncpg.Pool, stop: asyncio.Event) -> None:
     """Queue the scheduled jobs when they are due: daily maintenance (which enqueues nothing
     but a counts refresh) and, with a key set, encryption of uploads every
-    encrypt_uploads_interval_minutes (which enqueues nothing)."""
-    interval = get_settings().encrypt_uploads_interval_minutes
+    encrypt_uploads_interval_minutes (which enqueues nothing), and a full scan of each watched
+    library every watched_rescan_hours (issue #30)."""
+    settings = get_settings()
+    interval = settings.encrypt_uploads_interval_minutes
     while not stop.is_set():
         try:
             await maintenance.enqueue_if_due(pool)
             await upload_encryption.enqueue_if_due(pool, interval)
+            await enqueue_rescans_if_due(pool, settings.watched_rescan_hours)
         except (OSError, asyncpg.PostgresError):
             log.exception("schedule check failed")
         try:
