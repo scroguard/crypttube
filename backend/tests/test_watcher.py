@@ -301,9 +301,14 @@ async def test_a_failed_start_is_tried_again(app, clean, fake_observer):
     os.rmdir(paths[0])                                      # the share is away
     w = LibraryWatcher(pool)
     await w.reload()
-    assert (await _states(pool))[ids[0]][0] == "error" and w.dead() == ids
+    assert (await _states(pool))[ids[0]][0] == "error"
+    assert w.dead() == []                                   # backing off: not due for a minute
     os.mkdir(paths[0])                                      # it's back
-    await w.reload()
+    await w.reload(only_due=True)
+    assert fake_observer.started == []                      # the periodic retry respects the backoff
+    w._retry_at[ids[0]] = (0.0, 60.0)                       # ...until it has passed
+    assert w.dead() == ids
+    await w.reload(only_due=True)
     assert fake_observer.started == paths and w.dead() == []
     assert (await _states(pool))[ids[0]] == ("active", None)
     w.stop()
@@ -316,3 +321,63 @@ async def test_a_scan_all_postpones_the_periodic_rescan(app, clean):
     await _libs(pool, 1)
     await jobs.enqueue(pool, "scan", {"library_id": None}, dedupe_key="scan:all")
     assert await enqueue_rescans_if_due(pool, 6) == 0
+
+
+def test_failed_starts_back_off_and_the_watch_limit_waits_the_max(app):
+    w = LibraryWatcher(app.state.pool)
+    delays = []
+    for _ in range(8):
+        w._backoff(1, "library path is not available")
+        delays.append(w._retry_at[1][1])
+    assert delays == [60, 120, 240, 480, 960, 1920, 3600, 3600]
+    assert not w._due(1)
+    w._backoff(2, watcher_mod.WATCH_LIMIT_HINT)
+    assert w._retry_at[2][1] == watcher_mod.RETRY_MAX            # needs an operator: no fast retries
+    w._backoff(1, None)
+    assert 1 not in w._retry_at and w._due(1)
+
+
+async def test_run_retries_in_the_background_and_keeps_flushing(app, clean, fake_observer, monkeypatch):
+    """Plumb M1/L1, #31 round 2: the retry used to be awaited inside run(), so a slow start
+    stopped every library's events from being queued until it finished."""
+    import threading
+    monkeypatch.setattr(watcher_mod, "DEAD_CHECK_EVERY", 1)
+    monkeypatch.setattr(watcher_mod, "TICK_SECONDS", 0.02)
+    monkeypatch.setattr(watcher_mod, "RETRY_FIRST", 0.0)
+    pool = app.state.pool
+    ids, paths = await _libs(pool, 2)
+    a, b = ids
+    os.rmdir(paths[1])                                       # B's share is away
+    w = LibraryWatcher(pool, quiet_seconds=0)
+    await w.reload()
+    assert (await _states(pool))[b][0] == "error"
+
+    starting, release = threading.Event(), threading.Event()
+
+    def slow_for_b(path):
+        if path == paths[1]:
+            starting.set()
+            release.wait(10)                                 # B's watch takes a long time to register
+    fake_observer.behaviour = staticmethod(slow_for_b)
+    os.mkdir(paths[1])                                       # B is back
+
+    stop = asyncio.Event()
+    runner = asyncio.create_task(w.run(stop))
+    try:
+        assert await asyncio.to_thread(starting.wait, 5)     # run() started the retry...
+        w.debouncer.add(a, paths[0] + "/new")                # ...and A's events still get queued meanwhile
+        for _ in range(100):
+            if await pool.fetchval("SELECT count(*) FROM jobs WHERE payload->>'library_id' = $1", str(a)):
+                break
+            await asyncio.sleep(0.02)
+        assert await pool.fetchval("SELECT count(*) FROM jobs WHERE payload->>'library_id' = $1", str(a)) == 1
+        release.set()
+        for _ in range(100):
+            if (await _states(pool))[b] == ("active", None):
+                break
+            await asyncio.sleep(0.02)
+        assert (await _states(pool))[b] == ("active", None)
+    finally:
+        release.set()
+        stop.set()
+        await runner
