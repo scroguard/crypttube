@@ -338,3 +338,37 @@ async def test_other_unreadable_files_still_wait_for_a_change(app, library):
     assert (await scan(app, lid)).failed == 1
     await app.state.pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 days'")
     assert (await scan(app, lid)).unreadable == 1
+
+
+async def test_a_deleted_timed_out_file_is_forgotten(app, library, monkeypatch):
+    """Review of #30: a timed-out entry due for a retry must still be cleaned up once its
+    file is gone, not linger in Maintenance."""
+    from app import media
+    lid, root = library
+    video = root / "videos" / "h264.mp4"
+    real = media.ffprobe
+
+    async def stalls(path, *a, **k):
+        if path == str(video):
+            raise media.ProbeError(f"{media.PROBE_TIMEOUT_PREFIX} after 60s")
+        return await real(path, *a, **k)
+    monkeypatch.setattr(media, "ffprobe", stalls)
+    await scan(app, lid)
+    await app.state.pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 hours'")
+    video.unlink()
+    await scan(app, lid)
+    assert await app.state.pool.fetchval("SELECT count(*) FROM unreadable_files") == 0
+
+
+async def test_a_future_modification_time_counts_as_settled(app, library):
+    """Review of #30: a NAS clock ahead of the worker made a file "unsettled" on every scan,
+    and an unsettled scan re-queues itself, so the library was rescanned forever."""
+    lid, root = library
+    future = root / "videos" / "ahead.mp4"
+    shutil.copy(root / "videos" / "h264.mp4", future)
+    now = __import__("time").time()
+    for f in root.rglob("*"):                    # the fixture's files were just copied: make them old
+        os.utime(f, (now - 3600, now - 3600))
+    os.utime(future, (now + 3600, now + 3600))
+    stats = await scan(app, lid, settle_seconds=10)
+    assert stats.unsettled == 0 and stats.new == 8

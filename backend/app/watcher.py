@@ -269,9 +269,9 @@ class LibraryWatcher:
     async def run(self, stop: asyncio.Event) -> None:
         ticks = 0
         while not stop.is_set():
+            ticks += 1        # counted even when flush fails, so the dead check still runs
             try:
                 await self.flush()
-                ticks += 1
                 if ticks % DEAD_CHECK_EVERY == 0 and (dead := self.dead()):
                     log.error("watcher for librar%s %s stopped; restarting", "y" if len(dead) == 1 else "ies", dead)
                     await self.reload()

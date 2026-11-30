@@ -181,7 +181,11 @@ class Scanner:
             )
         }
 
-        settle_cutoff = datetime.now(timezone.utc) - timedelta(seconds=self.settle_seconds)
+        now = datetime.now(timezone.utc)
+        settle_cutoff = now - timedelta(seconds=self.settle_seconds)
+        # A modification time in the future (a NAS whose clock runs ahead) would look unsettled on
+        # every scan, and the scan re-queues itself while anything is unsettled; treat it as settled.
+        future = now + timedelta(seconds=self.settle_seconds)
         seen = {e.path for e in entries}
         # Files under a folder that couldn't be listed are unknown, not missing.
         blind = tuple(d.rstrip("/") + "/" for d in unreadable_dirs)
@@ -190,19 +194,19 @@ class Scanner:
         # Files known to be unreadable are left alone until they change. A probe that only timed
         # out is no verdict on the file (a busy host can starve it), so it's tried again once
         # probe_timeout_retry_hours have passed (issue #30).
-        unreadable = {
-            r["path"]: (r["size"], r["mod_time"])
-            for r in await self.pool.fetch(
-                """SELECT path, size, mod_time FROM unreadable_files
-                   WHERE library_id = $1 AND (path = $2 OR starts_with(path, $3))
-                     AND NOT (starts_with(reason, $4) AND last_seen < now() - make_interval(secs => $5))""",
-                library_id, str(root), str(root).rstrip("/") + "/",
-                media.PROBE_TIMEOUT_PREFIX, get_settings().probe_timeout_retry_hours * 3600,
-            )
-        }
+        known = await self.pool.fetch(
+            """SELECT path, size, mod_time,
+                      starts_with(reason, $4) AND last_seen < now() - make_interval(secs => $5) AS retry
+               FROM unreadable_files
+               WHERE library_id = $1 AND (path = $2 OR starts_with(path, $3))""",
+            library_id, str(root), str(root).rstrip("/") + "/",
+            media.PROBE_TIMEOUT_PREFIX, get_settings().probe_timeout_retry_hours * 3600,
+        )
+        unreadable = {r["path"]: (r["size"], r["mod_time"]) for r in known if not r["retry"]}
+        known_unreadable = [r["path"] for r in known]     # all of them, so a deleted one is forgotten
         new, changed, reappeared = [], [], []
         for e in entries:
-            if e.mod_time > settle_cutoff:
+            if settle_cutoff < e.mod_time <= future:
                 self.stats.unsettled += 1
                 continue
             row = existing.get(e.path)
@@ -264,7 +268,7 @@ class Scanner:
 
         await self._finalize_galleries()
         await pair_live_photos(self.pool, library_id)
-        await self._record_unreadable(library_id, [p for p in unreadable if p not in seen])
+        await self._record_unreadable(library_id, [p for p in known_unreadable if p not in seen])
         return self.stats
 
     async def _record_unreadable(self, library_id: int, gone: list[str]) -> None:
