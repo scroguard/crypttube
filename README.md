@@ -218,7 +218,22 @@ libraries; each library card in **Admin → Libraries** shows *Starting watcher�
 `fs.inotify.max_user_watches` (a per-host-user limit), raise it on the host, e.g.
 `sysctl -w fs.inotify.max_user_watches=1048576` (persist in `/etc/sysctl.d/`), or set
 `WATCHER_POLLING=true`. Note that inotify on NFS/SMB mounts only sees changes made through
-this host; for files added from other machines, use **Scan** / **Scan folder…**.
+this host. Files added from other machines are picked up by the periodic rescan, or straight away
+with **Scan** / **Scan folder…**.
+
+**Safety nets.** These catch what the watcher misses: changes from other machines, changes made
+while the worker was down, and watches lost on a remount.
+
+- **Periodic rescan:** every watched library gets a full scan every `WATCHED_RESCAN_HOURS` (6 by
+  default; 0 turns it off). Unchanged files aren't probed again.
+- **Watcher restarts:** the watcher looks at its threads every minute and restarts a library whose
+  observer or emitter has stopped. It also retries a library whose watch couldn't start.
+- **Timed-out probes:** a file whose probe only timed out (on a busy host) is tried again by a scan
+  once `PROBE_TIMEOUT_RETRY_HOURS` (1) have passed. Other unreadable files wait until they change.
+
+**Clocks:** a file whose modification time is in the future, for example from a NAS whose clock
+runs ahead, counts as finished copying. If the NAS is more than the settle time ahead, a file still
+being copied can be indexed half-written. The next scan sees it change and indexes it again.
 
 ## Media delivery
 

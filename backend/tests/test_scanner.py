@@ -303,3 +303,89 @@ async def test_allow_missing_gets_its_own_queued_job(app, client, library):
     b = (await client.post(f"/api/libraries/{lid}/scan", json={"allow_missing": True})).json()["job_id"]
     assert a != b
     assert await app.state.pool.fetchval("SELECT payload->>'allow_missing' FROM jobs WHERE id = $1", b) == "true"
+
+
+async def test_a_timed_out_probe_is_retried_later_not_skipped_forever(app, library, monkeypatch):
+    """Issue #30: a busy host stalled the idle-priority ffprobe; the timeout put the file in
+    unreadable_files, and every later scan skipped it until the file changed."""
+    from app import media
+    lid, root = library
+    pool = app.state.pool
+    video = str(root / "videos" / "h264.mp4")
+    real = media.ffprobe
+
+    async def stalls_once(path, *a, **k):
+        if path == video and not stalls_once.done:
+            stalls_once.done = True
+            raise media.ProbeTimeout("ffprobe timed out after 60s")
+        return await real(path, *a, **k)
+    stalls_once.done = False
+    monkeypatch.setattr(media, "ffprobe", stalls_once)
+
+    assert (await scan(app, lid)).failed == 1
+    # straight away: still skipped, so a file that really hangs ffprobe isn't re-read every scan
+    assert (await scan(app, lid)).unreadable == 1
+    # once probe_timeout_retry_hours have passed, the next scan tries it again and indexes it
+    await pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 hours'")
+    stats = await scan(app, lid)
+    assert (stats.new, stats.unreadable, stats.failed) == (1, 0, 0)
+    assert await pool.fetchval("SELECT count(*) FROM unreadable_files") == 0
+
+
+async def test_other_unreadable_files_still_wait_for_a_change(app, library):
+    lid, root = library
+    (root / "videos" / "broken.mp4").write_bytes(b"\0" * 5000)
+    assert (await scan(app, lid)).failed == 1
+    await app.state.pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 days'")
+    assert (await scan(app, lid)).unreadable == 1
+
+
+async def test_a_deleted_timed_out_file_is_forgotten(app, library, monkeypatch):
+    """Review of #30: a timed-out entry due for a retry must still be cleaned up once its
+    file is gone, not linger in Maintenance."""
+    from app import media
+    lid, root = library
+    video = root / "videos" / "h264.mp4"
+    real = media.ffprobe
+
+    async def stalls(path, *a, **k):
+        if path == str(video):
+            raise media.ProbeTimeout("ffprobe timed out after 60s")
+        return await real(path, *a, **k)
+    monkeypatch.setattr(media, "ffprobe", stalls)
+    await scan(app, lid)
+    await app.state.pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 hours'")
+    video.unlink()
+    await scan(app, lid)
+    assert await app.state.pool.fetchval("SELECT count(*) FROM unreadable_files") == 0
+
+
+async def test_a_future_modification_time_counts_as_settled(app, library):
+    """Review of #30: a NAS clock ahead of the worker made a file "unsettled" on every scan,
+    and an unsettled scan re-queues itself, so the library was rescanned forever."""
+    lid, root = library
+    future = root / "videos" / "ahead.mp4"
+    shutil.copy(root / "videos" / "h264.mp4", future)
+    now = __import__("time").time()
+    for f in root.rglob("*"):                    # the fixture's files were just copied: make them old
+        os.utime(f, (now - 3600, now - 3600))
+    os.utime(future, (now + 3600, now + 3600))
+    stats = await scan(app, lid, settle_seconds=10)
+    assert stats.unsettled == 0 and stats.new == 8
+
+
+async def test_only_a_real_timeout_is_retried(app, library, monkeypatch):
+    """Sentry N1 on #31: a failure whose message merely reads like a timeout stays parked."""
+    from app import media
+    lid, root = library
+    video = str(root / "videos" / "h264.mp4")
+    real = media.ffprobe
+
+    async def lookalike(path, *a, **k):
+        if path == video:
+            raise media.ProbeError("ffprobe timed out after 60s (but it's stderr, not our timeout)")
+        return await real(path, *a, **k)
+    monkeypatch.setattr(media, "ffprobe", lookalike)
+    await scan(app, lid)
+    await app.state.pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 hours'")
+    assert (await scan(app, lid)).unreadable == 1

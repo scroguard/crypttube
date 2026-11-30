@@ -65,6 +65,10 @@ class ProbeError(Exception):
     pass
 
 
+class ProbeTimeout(ProbeError):
+    """ffprobe didn't finish in time: no verdict on the file (the scanner retries it later)."""
+
+
 MP4_EXTS = frozenset(".mp4 .m4v .mov".split())
 MAX_MOOV = 256 * 1024 * 1024
 CONTAINERS = (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"udta", b"edts", b"mvex")
@@ -192,7 +196,7 @@ async def _ffprobe(path: str, timeout: float) -> dict:
     except TimeoutError:
         proc.kill()
         await proc.wait()
-        raise ProbeError(f"ffprobe timed out after {timeout}s")
+        raise ProbeTimeout(f"ffprobe timed out after {timeout}s")
     if proc.returncode != 0:
         raise ProbeError(err.decode(errors="replace").strip() or f"ffprobe exited {proc.returncode}")
     return json.loads(out)
