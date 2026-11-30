@@ -44,7 +44,7 @@ async def enqueue_rescans_if_due(pool: asyncpg.Pool, hours: float) -> int:
     due = await pool.fetch(
         """SELECT l.id FROM library_paths l
            WHERE l.enabled AND l.watch AND NOT EXISTS (
-               SELECT 1 FROM jobs j WHERE j.kind = 'scan' AND j.dedupe_key = 'scan:' || l.id
+               SELECT 1 FROM jobs j WHERE j.kind = 'scan' AND j.dedupe_key IN ('scan:' || l.id, 'scan:all')
                  AND (j.status IN ('queued', 'running') OR j.created_at > now() - make_interval(secs => $1)))
            ORDER BY l.id""", hours * 3600)
     for r in due:
@@ -148,8 +148,13 @@ def _inotify_fds() -> set[int]:
 
 
 def _alive(observer) -> bool:
+    """The observer's dispatcher thread AND its emitters, the threads that actually read the
+    filesystem. An emitter can stop on its own (a polling emitter whose share drops emits one
+    delete and quits) while the observer itself stays alive (Plumb M1 on #31)."""
     is_alive = getattr(observer, "is_alive", None)
-    return is_alive() if is_alive else True
+    if is_alive and not is_alive():
+        return False
+    return all(e.is_alive() for e in getattr(observer, "emitters", ()))
 
 
 def _stop_observer(observer) -> None:
@@ -264,7 +269,10 @@ class LibraryWatcher:
         return count
 
     def dead(self) -> list[int]:
-        return [lid for lid, (_, observer) in self._observers.items() if not _alive(observer)]
+        """Libraries that should be watched but aren't: a dead observer or emitter, or a start
+        that failed (the path was away), which is retried on the next check."""
+        return sorted([lid for lid, (_, observer) in self._observers.items() if not _alive(observer)]
+                      + [lid for lid in self._roots if lid not in self._observers])
 
     async def run(self, stop: asyncio.Event) -> None:
         ticks = 0
@@ -273,7 +281,7 @@ class LibraryWatcher:
             try:
                 await self.flush()
                 if ticks % DEAD_CHECK_EVERY == 0 and (dead := self.dead()):
-                    log.error("watcher for librar%s %s stopped; restarting", "y" if len(dead) == 1 else "ies", dead)
+                    log.warning("not watching librar%s %s; trying again", "y" if len(dead) == 1 else "ies", dead)
                     await self.reload()
             except Exception:
                 log.exception("watcher flush failed")

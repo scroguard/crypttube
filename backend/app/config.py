@@ -34,8 +34,9 @@ class Settings(BaseSettings):
     # watcher can't see: made on a NAS from another machine, while the worker was down, or
     # after a remount dropped the watches (issue #30). Unchanged files cost no probes.
     watched_rescan_hours: float = 6
-    # A file whose probe timed out (a busy host can starve the idle-priority ffprobe) is tried
-    # again after this long, instead of being skipped until it changes (issue #30).
+    # A file whose probe timed out (a busy host can starve the idle-priority ffprobe) becomes
+    # eligible again after this long, instead of being skipped until it changes (issue #30). It's
+    # retried by the next scan that covers it: on a quiet library, the periodic rescan.
     probe_timeout_retry_hours: float = 1
     # users' own libraries: the least time between a user's scan (or preview rebuild) requests
     # for one library; a request sooner is answered 429 with Retry-After

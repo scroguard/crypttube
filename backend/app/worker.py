@@ -493,6 +493,7 @@ HANDLERS = {folder_links.JOB_KIND: handle_folder_link_backfill, folder_links.REM
             maintenance.CLEANUP_KIND: handle_cleanup, maintenance.JOB_KIND: handle_maintenance}
 
 SCHEDULE_CHECK_SECONDS = 60
+RESCAN_CHECK_SECONDS = 600
 
 
 async def schedule_loop(pool: asyncpg.Pool, stop: asyncio.Event) -> None:
@@ -502,11 +503,15 @@ async def schedule_loop(pool: asyncpg.Pool, stop: asyncio.Event) -> None:
     library every watched_rescan_hours (issue #30)."""
     settings = get_settings()
     interval = settings.encrypt_uploads_interval_minutes
+    rescan_checked = None
     while not stop.is_set():
         try:
             await maintenance.enqueue_if_due(pool)
             await upload_encryption.enqueue_if_due(pool, interval)
-            await enqueue_rescans_if_due(pool, settings.watched_rescan_hours)
+            # every RESCAN_CHECK_SECONDS, not every minute: it looks through the jobs table
+            if rescan_checked is None or time.monotonic() - rescan_checked >= RESCAN_CHECK_SECONDS:
+                await enqueue_rescans_if_due(pool, settings.watched_rescan_hours)
+                rescan_checked = time.monotonic()
         except (OSError, asyncpg.PostgresError):
             log.exception("schedule check failed")
         try:

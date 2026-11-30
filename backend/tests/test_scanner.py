@@ -317,7 +317,7 @@ async def test_a_timed_out_probe_is_retried_later_not_skipped_forever(app, libra
     async def stalls_once(path, *a, **k):
         if path == video and not stalls_once.done:
             stalls_once.done = True
-            raise media.ProbeError(f"{media.PROBE_TIMEOUT_PREFIX} after 60s")
+            raise media.ProbeTimeout("ffprobe timed out after 60s")
         return await real(path, *a, **k)
     stalls_once.done = False
     monkeypatch.setattr(media, "ffprobe", stalls_once)
@@ -350,7 +350,7 @@ async def test_a_deleted_timed_out_file_is_forgotten(app, library, monkeypatch):
 
     async def stalls(path, *a, **k):
         if path == str(video):
-            raise media.ProbeError(f"{media.PROBE_TIMEOUT_PREFIX} after 60s")
+            raise media.ProbeTimeout("ffprobe timed out after 60s")
         return await real(path, *a, **k)
     monkeypatch.setattr(media, "ffprobe", stalls)
     await scan(app, lid)
@@ -372,3 +372,20 @@ async def test_a_future_modification_time_counts_as_settled(app, library):
     os.utime(future, (now + 3600, now + 3600))
     stats = await scan(app, lid, settle_seconds=10)
     assert stats.unsettled == 0 and stats.new == 8
+
+
+async def test_only_a_real_timeout_is_retried(app, library, monkeypatch):
+    """Sentry N1 on #31: a failure whose message merely reads like a timeout stays parked."""
+    from app import media
+    lid, root = library
+    video = str(root / "videos" / "h264.mp4")
+    real = media.ffprobe
+
+    async def lookalike(path, *a, **k):
+        if path == video:
+            raise media.ProbeError("ffprobe timed out after 60s (but it's stderr, not our timeout)")
+        return await real(path, *a, **k)
+    monkeypatch.setattr(media, "ffprobe", lookalike)
+    await scan(app, lid)
+    await app.state.pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 hours'")
+    assert (await scan(app, lid)).unreadable == 1

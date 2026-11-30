@@ -266,3 +266,53 @@ async def test_a_dead_observer_is_restarted(app, clean, fake_observer):
     assert fake_observer.started == paths * 2                   # restarted
     assert (await _states(pool))[ids[0]] == ("active", None)
     w.stop()
+
+
+
+class _Thread:
+    def __init__(self, alive=True):
+        self.alive = alive
+
+    def is_alive(self):
+        return self.alive
+
+
+async def test_a_dead_emitter_counts_as_dead(app, clean, fake_observer):
+    """Plumb M1 on #31: the observer's own thread lives on when an emitter (the thread that
+    reads the filesystem) stops, e.g. a polling emitter after its share drops."""
+    pool = app.state.pool
+    ids, paths = await _libs(pool, 1)
+    w = LibraryWatcher(pool)
+    await w.reload()
+    obs = w._observers[ids[0]][1]
+    obs.is_alive = lambda: True
+    obs.emitters = [_Thread(alive=False)]
+    assert w.dead() == ids
+    await w.reload()
+    assert fake_observer.started == paths * 2
+    w.stop()
+
+
+async def test_a_failed_start_is_tried_again(app, clean, fake_observer):
+    """Plumb M1 on #31: a start that failed (the path was away) left the library out of the
+    observers, so nothing ever retried it."""
+    pool = app.state.pool
+    ids, paths = await _libs(pool, 1)
+    os.rmdir(paths[0])                                      # the share is away
+    w = LibraryWatcher(pool)
+    await w.reload()
+    assert (await _states(pool))[ids[0]][0] == "error" and w.dead() == ids
+    os.mkdir(paths[0])                                      # it's back
+    await w.reload()
+    assert fake_observer.started == paths and w.dead() == []
+    assert (await _states(pool))[ids[0]] == ("active", None)
+    w.stop()
+
+
+async def test_a_scan_all_postpones_the_periodic_rescan(app, clean):
+    from app import jobs
+    from app.watcher import enqueue_rescans_if_due
+    pool = app.state.pool
+    await _libs(pool, 1)
+    await jobs.enqueue(pool, "scan", {"library_id": None}, dedupe_key="scan:all")
+    assert await enqueue_rescans_if_due(pool, 6) == 0

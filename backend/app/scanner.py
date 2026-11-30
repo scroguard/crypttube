@@ -146,7 +146,7 @@ class Scanner:
         self._folder_galleries: dict[str, int] = {}
         self._folder_locks: dict[str, asyncio.Lock] = {}
         self._affected_galleries: set[int] = set()
-        self._failures: list[tuple[Entry, str]] = []
+        self._failures: list[tuple[Entry, str, bool]] = []    # entry, reason, timed out
         self._indexed: list[str] = []
         self._has_links = False
         self._moved_from: dict[int, str] = {}
@@ -185,6 +185,8 @@ class Scanner:
         settle_cutoff = now - timedelta(seconds=self.settle_seconds)
         # A modification time in the future (a NAS whose clock runs ahead) would look unsettled on
         # every scan, and the scan re-queues itself while anything is unsettled; treat it as settled.
+        # The trade-off: with a clock more than settle_seconds ahead, a file still being copied can be
+        # indexed half-written; the next scan sees it change and indexes it again (README).
         future = now + timedelta(seconds=self.settle_seconds)
         seen = {e.path for e in entries}
         # Files under a folder that couldn't be listed are unknown, not missing.
@@ -196,11 +198,11 @@ class Scanner:
         # probe_timeout_retry_hours have passed (issue #30).
         known = await self.pool.fetch(
             """SELECT path, size, mod_time,
-                      starts_with(reason, $4) AND last_seen < now() - make_interval(secs => $5) AS retry
+                      timed_out AND last_seen < now() - make_interval(secs => $4) AS retry
                FROM unreadable_files
                WHERE library_id = $1 AND (path = $2 OR starts_with(path, $3))""",
             library_id, str(root), str(root).rstrip("/") + "/",
-            media.PROBE_TIMEOUT_PREFIX, get_settings().probe_timeout_retry_hours * 3600,
+            get_settings().probe_timeout_retry_hours * 3600,
         )
         unreadable = {r["path"]: (r["size"], r["mod_time"]) for r in known if not r["retry"]}
         known_unreadable = [r["path"] for r in known]     # all of them, so a deleted one is forgotten
@@ -276,11 +278,13 @@ class Scanner:
         async with self.pool.acquire() as conn, conn.transaction():
             if self._failures:
                 await conn.executemany(
-                    """INSERT INTO unreadable_files (path, library_id, size, mod_time, reason)
-                       VALUES ($1, $2, $3, $4, $5)
+                    """INSERT INTO unreadable_files (path, library_id, size, mod_time, reason, timed_out)
+                       VALUES ($1, $2, $3, $4, $5, $6)
                        ON CONFLICT (path) DO UPDATE SET library_id = EXCLUDED.library_id, size = EXCLUDED.size,
-                           mod_time = EXCLUDED.mod_time, reason = EXCLUDED.reason, last_seen = now()""",
-                    [(e.path, library_id, e.size, e.mod_time, reason) for e, reason in self._failures])
+                           mod_time = EXCLUDED.mod_time, reason = EXCLUDED.reason, timed_out = EXCLUDED.timed_out,
+                           last_seen = now()""",
+                    [(e.path, library_id, e.size, e.mod_time, reason, timed_out)
+                     for e, reason, timed_out in self._failures])
             forget = self._indexed + gone
             if forget:
                 await conn.execute("DELETE FROM unreadable_files WHERE path = ANY($1::text[])", forget)
@@ -383,7 +387,8 @@ class Scanner:
         except (media.ProbeError, OSError, ValueError, asyncpg.PostgresError) as exc:
             self._record_failure(e, exc)
             if not isinstance(exc, asyncpg.PostgresError):     # a database hiccup isn't the file's fault
-                self._failures.append((e, str(exc).strip()[:1000] or type(exc).__name__))
+                self._failures.append((e, str(exc).strip()[:1000] or type(exc).__name__,
+                                       isinstance(exc, media.ProbeTimeout)))
 
     def _record_failure(self, e: Entry, exc: Exception) -> None:
         log.warning("failed to index %s: %s", e.path, exc)
