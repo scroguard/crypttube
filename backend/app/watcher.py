@@ -191,6 +191,7 @@ class LibraryWatcher:
         self._lock = asyncio.Lock()
         self._retry_at: dict[int, tuple[float, float]] = {}     # library -> (when, last delay)
         self._retry_task: asyncio.Task | None = None
+        self._stopped = False
 
     def _emit(self, library_id: int, directory: str) -> None:
         # Called on watchdog's thread.
@@ -255,12 +256,23 @@ class LibraryWatcher:
                 del self._retry_at[lid]
             new = {lid: path for lid, path in wanted.items()
                    if lid not in self._observers and (not only_due or self._due(lid))}
+            if not only_due:
+                # A reload someone asked for (a library change) starts each backoff afresh, so user
+                # actions never lengthen it, and an edited path doesn't inherit the old delay (Plumb L1).
+                for lid in new:
+                    self._retry_at.pop(lid, None)
             if new:
                 await self.pool.execute(
                     "UPDATE library_paths SET watch_state = 'starting', watch_error = NULL WHERE id = ANY($1)",
                     list(new))
             for lid, path in new.items():
                 observer, error = await asyncio.to_thread(self._start, lid, path)
+                if self._stopped:
+                    # stop() ran while this start was in its thread (cancelling the task can't
+                    # stop the thread): don't keep an observer nobody will stop (Plumb nit).
+                    if observer is not None:
+                        await asyncio.to_thread(_stop_observer, observer)
+                    return
                 self._backoff(lid, error)
                 if observer is not None:
                     self._observers[lid] = (path, observer)
@@ -273,6 +285,7 @@ class LibraryWatcher:
                      "y" if len(wanted) == 1 else "ies")
 
     def stop(self) -> None:
+        self._stopped = True
         if self._retry_task is not None:
             self._retry_task.cancel()
         for _, observer in self._observers.values():

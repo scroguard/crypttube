@@ -381,3 +381,35 @@ async def test_run_retries_in_the_background_and_keeps_flushing(app, clean, fake
         release.set()
         stop.set()
         await runner
+
+
+async def test_a_requested_reload_restarts_the_backoff(app, clean, fake_observer):
+    """Plumb L1, #31 round 3: library edits elsewhere used to double a failed library's delay."""
+    pool = app.state.pool
+    ids, paths = await _libs(pool, 1)
+    os.rmdir(paths[0])
+    w = LibraryWatcher(pool)
+    for _ in range(6):
+        await w.reload()                                     # e.g. six edits to other libraries
+    assert w._retry_at[ids[0]][1] == watcher_mod.RETRY_FIRST
+    w.stop()
+
+
+async def test_a_start_finishing_after_stop_is_not_kept(app, clean, fake_observer):
+    """Plumb nit, #31 round 3: stop() can't stop a start running in its thread."""
+    import threading
+    pool = app.state.pool
+    ids, paths = await _libs(pool, 1)
+    starting, release = threading.Event(), threading.Event()
+
+    def slow(path):
+        starting.set()
+        release.wait(10)
+    fake_observer.behaviour = staticmethod(slow)
+    w = LibraryWatcher(pool)
+    task = asyncio.create_task(w.reload())
+    assert await asyncio.to_thread(starting.wait, 5)
+    w.stop()
+    release.set()
+    await task
+    assert w._observers == {}
