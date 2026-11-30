@@ -585,6 +585,11 @@ test("assign performers to images (bulk + lightbox) and to a scene (inline)", as
   await refreshed;
   await viewer.getByRole("button", { name: "Edit" }).click();
   const dialog = page.getByRole("dialog", { name: "Edit image" });
+  // the edit dialog is portalled out of the viewer: it is the modal one now, and the viewer is
+  // inert behind it, so screen readers don't hide it (Lumen on #32)
+  await expect(dialog).toHaveAttribute("aria-modal", "true");
+  await expect(viewer).toHaveAttribute("aria-modal", "false");
+  await expect(viewer).toHaveAttribute("inert", "");
   // now she has one: the edit dialog offers it too, and asks before replacing it
   const asked: string[] = [];
   page.once("dialog", (d) => { asked.push(d.message()); return d.dismiss(); });

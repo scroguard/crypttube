@@ -76,8 +76,10 @@ export default function Lightbox({ images, index, onIndex, onClose, onNearEnd, t
 
   if (!image) return null;
   return (
+    // While the edit dialog is open (portalled into <body>, outside this element), the viewer steps
+    // back: it isn't modal and is inert, so screen readers don't hide the edit dialog behind it.
     <div ref={frame} tabIndex={-1} className="fixed inset-0 z-50 flex flex-col bg-bg/95 outline-none"
-         role="dialog" aria-modal="true" aria-label="Image viewer" data-testid="lightbox">
+         role="dialog" aria-modal={!editing} inert={editing} aria-label="Image viewer" data-testid="lightbox">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 text-sm text-text">
         <span className="tabular-nums" data-testid="lightbox-counter">{index + 1} / {total ?? images.length}</span>
         <span className="truncate">{image.title}</span>

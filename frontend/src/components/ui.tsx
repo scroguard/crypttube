@@ -50,9 +50,11 @@ export function Modal({ title, onClose, children, wide = false }: {
   // have backdrop-blur) becomes the containing block for `fixed`, which squeezed the overlay
   // into the toolbar (issue #29).
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-overlay p-4 pt-[10vh]"
+    // data-no-marquee: in <body> the overlay is no longer inside the bulk bar, so a drag that starts
+    // on the backdrop mustn't start selecting the items behind it.
+    <div data-no-marquee className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-overlay p-4 pt-[10vh]"
          onMouseDown={(e) => e.target === e.currentTarget && close.current()}>
-      <div role="dialog" aria-label={title}
+      <div role="dialog" aria-modal="true" aria-label={title}
            className={`card w-full ${wide ? "max-w-3xl" : "max-w-md"} bg-surface p-5 shadow-2xl`}>
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-lg font-semibold">{title}</h2>
