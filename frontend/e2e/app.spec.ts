@@ -585,6 +585,11 @@ test("assign performers to images (bulk + lightbox) and to a scene (inline)", as
   await refreshed;
   await viewer.getByRole("button", { name: "Edit" }).click();
   const dialog = page.getByRole("dialog", { name: "Edit image" });
+  // the edit dialog is portalled out of the viewer: it is the modal one now, and the viewer is
+  // inert behind it, so screen readers don't hide it (Lumen on #32)
+  await expect(dialog).toHaveAttribute("aria-modal", "true");
+  await expect(viewer).toHaveAttribute("aria-modal", "false");
+  await expect(viewer).toHaveAttribute("inert", "");
   // now she has one: the edit dialog offers it too, and asks before replacing it
   const asked: string[] = [];
   page.once("dialog", (d) => { asked.push(d.message()); return d.dismiss(); });
@@ -855,6 +860,11 @@ test("dialogs keep focus while typing (create performer, studio, tag)", async ()
     await nav(navName).click();
     await page.getByRole("button", { name: button }).click();
     const dialog = page.getByRole("dialog", { name: button });
+    // Issue #29: opened from the sticky toolbar, the overlay must cover the window, not
+    // the toolbar's strip (its backdrop-blur used to be the containing block).
+    const overlay = await dialog.evaluate((el) => el.parentElement!.getBoundingClientRect().height);
+    expect(overlay).toBe(page.viewportSize()!.height);
+    await expect(dialog.getByRole("button", { name: "Create" })).toBeInViewport({ ratio: 1 });
     const input = dialog.getByLabel("Name");
     await expect(input).toBeFocused();
     await input.pressSequentially(name, { delay: 20 });
