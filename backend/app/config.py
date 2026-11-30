@@ -30,6 +30,13 @@ class Settings(BaseSettings):
     watcher_polling: bool = False
     watcher_quiet_seconds: float = 5
     watcher_max_wait_seconds: float = 60
+    # A full scan of each watched library at least this often (0 = never), for changes the
+    # watcher can't see: made on a NAS from another machine, while the worker was down, or
+    # after a remount dropped the watches (issue #30). Unchanged files cost no probes.
+    watched_rescan_hours: float = 6
+    # A file whose probe timed out (a busy host can starve the idle-priority ffprobe) is tried
+    # again after this long, instead of being skipped until it changes (issue #30).
+    probe_timeout_retry_hours: float = 1
     # users' own libraries: the least time between a user's scan (or preview rebuild) requests
     # for one library; a request sooner is answered 429 with Retry-After
     my_library_cooldown_seconds: float = 300

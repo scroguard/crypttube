@@ -303,3 +303,38 @@ async def test_allow_missing_gets_its_own_queued_job(app, client, library):
     b = (await client.post(f"/api/libraries/{lid}/scan", json={"allow_missing": True})).json()["job_id"]
     assert a != b
     assert await app.state.pool.fetchval("SELECT payload->>'allow_missing' FROM jobs WHERE id = $1", b) == "true"
+
+
+async def test_a_timed_out_probe_is_retried_later_not_skipped_forever(app, library, monkeypatch):
+    """Issue #30: a busy host stalled the idle-priority ffprobe; the timeout put the file in
+    unreadable_files, and every later scan skipped it until the file changed."""
+    from app import media
+    lid, root = library
+    pool = app.state.pool
+    video = str(root / "videos" / "h264.mp4")
+    real = media.ffprobe
+
+    async def stalls_once(path, *a, **k):
+        if path == video and not stalls_once.done:
+            stalls_once.done = True
+            raise media.ProbeError(f"{media.PROBE_TIMEOUT_PREFIX} after 60s")
+        return await real(path, *a, **k)
+    stalls_once.done = False
+    monkeypatch.setattr(media, "ffprobe", stalls_once)
+
+    assert (await scan(app, lid)).failed == 1
+    # straight away: still skipped, so a file that really hangs ffprobe isn't re-read every scan
+    assert (await scan(app, lid)).unreadable == 1
+    # once probe_timeout_retry_hours have passed, the next scan tries it again and indexes it
+    await pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 hours'")
+    stats = await scan(app, lid)
+    assert (stats.new, stats.unreadable, stats.failed) == (1, 0, 0)
+    assert await pool.fetchval("SELECT count(*) FROM unreadable_files") == 0
+
+
+async def test_other_unreadable_files_still_wait_for_a_change(app, library):
+    lid, root = library
+    (root / "videos" / "broken.mp4").write_bytes(b"\0" * 5000)
+    assert (await scan(app, lid)).failed == 1
+    await app.state.pool.execute("UPDATE unreadable_files SET last_seen = now() - interval '2 days'")
+    assert (await scan(app, lid)).unreadable == 1

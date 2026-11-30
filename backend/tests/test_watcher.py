@@ -234,3 +234,35 @@ async def test_failed_watch_releases_its_inotify_descriptor(app, clean, fake_obs
     await w.reload()
     assert opened and opened[0] > 0
     assert watcher_mod._inotify_fds() == before  # the orphaned descriptor was closed
+
+
+# --- the safety nets for missed changes (issue #30) -----------------------------------
+
+async def test_periodic_rescan_queues_each_watched_library_when_due(app, clean):
+    from app.watcher import enqueue_rescans_if_due
+    pool = app.state.pool
+    ids, _ = await _libs(pool, 2)
+    await pool.execute("INSERT INTO library_paths (path, watch) VALUES ('/media/not-watched', false)")
+    assert await enqueue_rescans_if_due(pool, 6) == 2
+    assert await enqueue_rescans_if_due(pool, 6) == 0          # queued already
+    await pool.execute("UPDATE jobs SET status = 'done'")
+    assert await enqueue_rescans_if_due(pool, 6) == 0          # ran within the interval
+    await pool.execute("UPDATE jobs SET created_at = now() - interval '7 hours'")
+    assert await enqueue_rescans_if_due(pool, 6) == 2
+    assert await enqueue_rescans_if_due(pool, 0) == 0          # 0 turns it off
+    payloads = {r["payload"]["library_id"] for r in await pool.fetch("SELECT payload FROM jobs WHERE status = 'queued'")}
+    assert payloads == set(ids)
+
+
+async def test_a_dead_observer_is_restarted(app, clean, fake_observer):
+    pool = app.state.pool
+    ids, paths = await _libs(pool, 1)
+    w = LibraryWatcher(pool)
+    await w.reload()
+    assert fake_observer.started == paths and w.dead() == []
+    w._observers[ids[0]][1].is_alive = lambda: False          # its thread died
+    assert w.dead() == ids
+    await w.reload()
+    assert fake_observer.started == paths * 2                   # restarted
+    assert (await _states(pool))[ids[0]] == ("active", None)
+    w.stop()

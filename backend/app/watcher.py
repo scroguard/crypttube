@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 
 # Beyond this many distinct directories, one full-library scan is cheaper.
 MAX_DIRS_PER_LIBRARY = 50
+# How often (in run-loop seconds) to look for observers whose thread has died.
+DEAD_CHECK_EVERY = 60
 
 
 def collapse(dirs: set[str]) -> list[str]:
@@ -32,6 +34,24 @@ def collapse(dirs: set[str]) -> list[str]:
         if not any(d == k or d.startswith(k.rstrip("/") + "/") for k in kept):
             kept.append(d)
     return kept
+
+
+async def enqueue_rescans_if_due(pool: asyncpg.Pool, hours: float) -> int:
+    """A full scan of each watched library that hasn't had one queued, run or running within
+    `hours` (issue #30): the safety net for changes inotify never reports. Returns jobs queued."""
+    if hours <= 0:
+        return 0
+    due = await pool.fetch(
+        """SELECT l.id FROM library_paths l
+           WHERE l.enabled AND l.watch AND NOT EXISTS (
+               SELECT 1 FROM jobs j WHERE j.kind = 'scan' AND j.dedupe_key = 'scan:' || l.id
+                 AND (j.status IN ('queued', 'running') OR j.created_at > now() - make_interval(secs => $1)))
+           ORDER BY l.id""", hours * 3600)
+    for r in due:
+        await jobs.enqueue(pool, "scan", {"library_id": r["id"], "path": None}, dedupe_key=scan_dedupe_key(r["id"]))
+    if due:
+        log.info("queued the periodic rescan of %d watched librar%s", len(due), "y" if len(due) == 1 else "ies")
+    return len(due)
 
 
 def scan_dedupe_key(library_id: int | None, path: str | None = None) -> str:
@@ -127,6 +147,11 @@ def _inotify_fds() -> set[int]:
     return fds
 
 
+def _alive(observer) -> bool:
+    is_alive = getattr(observer, "is_alive", None)
+    return is_alive() if is_alive else True
+
+
 def _stop_observer(observer) -> None:
     try:
         observer.stop()
@@ -191,7 +216,10 @@ class LibraryWatcher:
             wanted = {r["id"]: r["path"].rstrip("/") for r in rows}
             self._roots = wanted
 
-            for lid in [lid for lid, (path, _) in self._observers.items() if wanted.get(lid) != path]:
+            # Also restarts an observer whose thread has died (issue #30): it would otherwise
+            # report "active" while seeing nothing.
+            for lid in [lid for lid, (path, obs) in self._observers.items()
+                        if wanted.get(lid) != path or not _alive(obs)]:
                 _, observer = self._observers.pop(lid)
                 await asyncio.to_thread(_stop_observer, observer)
             await self.pool.execute(
@@ -235,10 +263,18 @@ class LibraryWatcher:
                 count += 1
         return count
 
+    def dead(self) -> list[int]:
+        return [lid for lid, (_, observer) in self._observers.items() if not _alive(observer)]
+
     async def run(self, stop: asyncio.Event) -> None:
+        ticks = 0
         while not stop.is_set():
             try:
                 await self.flush()
+                ticks += 1
+                if ticks % DEAD_CHECK_EVERY == 0 and (dead := self.dead()):
+                    log.error("watcher for librar%s %s stopped; restarting", "y" if len(dead) == 1 else "ies", dead)
+                    await self.reload()
             except Exception:
                 log.exception("watcher flush failed")
             try:
